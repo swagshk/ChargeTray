@@ -20,12 +20,14 @@ class Hid
     static extern bool HidD_GetFeature(SafeFileHandle h, [Out, In] byte[] buf, int size);
     [DllImport("hid.dll")]
     static extern bool HidD_SetFeature(SafeFileHandle h, byte[] buf, int size);
+    public static bool HasMouse, HasHeadset;
     public static int Mouse;
     public static bool Charging;
     static string[] paths;
     public static volatile bool dirty = true;
     static string[] Discover()
     {
+        meters.Clear();
         Guid g = new Guid("4d1e55b2-f16f-11cf-88cb-001111000030");
         var found = new System.Collections.Generic.List<string>(3);
         char[] buf = new char[16384];
@@ -48,8 +50,7 @@ class Hid
             string path = new string (buf, i, end - i).ToLowerInvariant();
             i = end + 1;
             bool alpha = path.Contains("vid_03f0&pid_098d");
-            if (!alpha && !path.Contains("vid_36a7&pid_a868") && !path.Contains("vid_36a7&pid_a869"))
-                continue;
+            bool known = alpha || path.Contains("vid_36a7&pid_a868") || path.Contains("vid_36a7&pid_a869");
             using (var h = CreateFileW(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
             {
                 IntPtr p;
@@ -59,6 +60,11 @@ class Hid
                 try
                 {
                     HidP_GetCaps(p, c);
+                    if (!known)
+                    {
+                        Inspect(path, h, p, c);
+                        continue;
+                    }
                 }
                 finally
                 {
@@ -83,6 +89,8 @@ class Hid
         {
             dirty = false;
             paths = Discover();
+            HasMouse = Array.Exists(paths, x => x.Contains("vid_36a7"));
+            HasHeadset = Array.Exists(paths, x => x.Contains("vid_03f0"));
         }
 
         foreach (string path in paths)
@@ -157,5 +165,73 @@ class Hid
         }
 
         return result;
+    }
+
+    // Standard HID Battery Strength (Generic Device Controls 06:20).
+    // Unknown hardware receives only descriptor-declared GET_FEATURE reads.
+    [DllImport("hid.dll")]
+    static extern int HidP_GetSpecificValueCaps(int type, ushort page, ushort link, ushort usage, [Out] byte[] caps, ref ushort count, IntPtr p);
+    [DllImport("hid.dll")]
+    static extern int HidP_GetUsageValue(int type, ushort page, ushort link, ushort usage, out uint value, IntPtr p, byte[] report, int size);
+    [DllImport("hid.dll")]
+    static extern bool HidD_GetProductString(SafeFileHandle h, [Out] byte[] name, int length);
+    class Meter
+    {
+        public string path, name, kind;
+        public int min, max, size;
+        public byte reportId;
+        public ushort link;
+    }
+
+    static readonly System.Collections.Generic.List<Meter> meters = new System.Collections.Generic.List<Meter>();
+    static void Inspect(string path, SafeFileHandle h, IntPtr p, ushort[] c)
+    {
+        if (c[4] < 2 || c[30] == 0)
+            return;
+        ushort count = 1;
+        var v = new byte[72];
+        if (HidP_GetSpecificValueCaps(2, 6, 0, 32, v, ref count, p) != 0x110000 || count != 1)
+            return;
+        int low = BitConverter.ToInt32(v, 40), high = BitConverter.ToInt32(v, 44);
+        if (low < 0 || high <= low)
+            return;
+        byte[] label = new byte[256];
+        string name = HidD_GetProductString(h, label, label.Length) ? Encoding.Unicode.GetString(label).TrimEnd('\0') : "HID";
+        string kind = c[1] == 1 && c[0] == 6 ? "key" : c[1] == 1 && c[0] == 2 ? "mouse" : Devices.Kind(name);
+        meters.Add(new Meter { path = path, name = name, kind = kind, min = low, max = high, size = c[4], reportId = v[2], link = BitConverter.ToUInt16(v, 6) });
+    }
+
+    public static void Standard(System.Collections.Generic.List<Reading> list)
+    {
+        foreach (var m in meters)
+        {
+            using (var h = CreateFileW(m.path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
+            {
+                IntPtr p;
+                if (h.IsInvalid || !HidD_GetPreparsedData(h, out p))
+                {
+                    dirty = true;
+                    continue;
+                }
+
+                try
+                {
+                    byte[] report = new byte[m.size];
+                    report[0] = m.reportId;
+                    uint value;
+                    if (!HidD_GetFeature(h, report, m.size) || HidP_GetUsageValue(2, 6, m.link, 32, out value, p, report, m.size) != 0x110000)
+                        continue;
+                    if (value < m.min || value > m.max)
+                        continue;
+                    int pct = (int)Math.Round((value - m.min) * 100.0 / (m.max - m.min));
+                    if (!list.Exists(d => d.Name == m.name))
+                        list.Add(new Reading(m.name, m.kind, pct));
+                }
+                finally
+                {
+                    HidD_FreePreparsedData(p);
+                }
+            }
+        }
     }
 }

@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Text;
 using System;
 using System.Drawing;
@@ -8,17 +9,6 @@ using Microsoft.Win32;
 
 class Tray : ApplicationContext
 {
-    int[] previous =
-    {
-        -2,
-        -2
-    };
-    bool charging;
-    string[] names =
-    {
-        "HyperX Cloud Alpha Wireless",
-        "WLMouse Beast X Mini Pro"
-    };
     ContextMenuStrip menu = new ContextMenuStrip();
     Timer timer = new Timer
     {
@@ -30,12 +20,6 @@ class Tray : ApplicationContext
     Tray()
     {
         ui.CreateControl();
-        for (int i = 0; i < 2; i++)
-        {
-            menu.Items.Add(names[i]);
-            Show(i, -1, false);
-        }
-
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Обновить сейчас", null, delegate
         {
@@ -89,15 +73,25 @@ class Tray : ApplicationContext
         busy = true;
         System.Threading.ThreadPool.QueueUserWorkItem(delegate (object state)
         {
-            int h = Hid.Read();
+            List<Reading> items;
+            try
+            {
+                items = Devices.Read();
+            }
+            catch (Exception)
+            {
+                Hid.dirty = true;
+                items = null;
+            }
+
             try
             {
                 ui.BeginInvoke((Action)delegate
                 {
                     if (closed)
                         return;
-                    Show(0, h, false);
-                    Show(1, Hid.Mouse, Hid.Charging);
+                    if (items != null)
+                        Apply(items);
                     busy = false;
                 });
             }
@@ -107,16 +101,30 @@ class Tray : ApplicationContext
         });
     }
 
-    void Show(int i, int n, bool charge)
+    int rows;
+    string signature;
+    void Apply(List<Reading> devices)
     {
-        if (previous[i] == n && (i == 0 || charge == charging))
+        if (devices.Count == 0)
+            devices.Add(new Reading("Нет данных / No battery data", "battery", -1));
+        string key = String.Join("\n", devices.ConvertAll(d => d.Kind + d.Label));
+        if (signature == key || menu.Visible)
             return;
-        previous[i] = n;
-        if (i == 1)
-            charging = charge;
-        var item = menu.Items[i];
-        item.Text = names[i] + " • " + (n < 0 ? "нет ответа" : n + "%" + (charge ? " · зарядка" : ""));
-        strip.values[i] = n < 0 ? "—" : n + "%";
+        signature = key;
+        while (rows > 0)
+        {
+            menu.Items[0].Dispose();
+            rows--;
+        }
+
+        foreach (var d in devices)
+        {
+            var item = new ToolStripMenuItem(d.Label.Replace("&", "&&"));
+            menu.Items.Insert(rows++, item);
+        }
+
+        strip.items = devices;
+        strip.AlignBar();
         strip.Invalidate();
     }
 
@@ -259,11 +267,18 @@ class Strip : Form
         }
     }
 
-    public string[] values =
+    public List<Reading> items = new List<Reading>
     {
-        "—",
-        "—"
+        new Reading("ChargeTray", "battery", -1)
     };
+    int Slots
+    {
+        get
+        {
+            return Math.Min(4, items.Count);
+        }
+    }
+
     public Strip()
     {
         Text = "ChargeTray • Заряд";
@@ -311,7 +326,7 @@ class Strip : Form
             return;
         }
 
-        var box = new Rectangle(r.l - 132, (r.t + r.b) / 2 - 14, 132, 28);
+        var box = new Rectangle(r.l - Slots * 66, (r.t + r.b) / 2 - 14, Slots * 66, 28);
         bool raise = Bounds != box || !Visible || active != h;
         active = h;
         if (Bounds != box)
@@ -326,23 +341,53 @@ class Strip : Form
     {
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var p = new Pen(ForeColor, 1.15f))
+        for (int i = 0; i < Slots; i++)
         {
-            p.LineJoin = LineJoin.Round;
-            p.StartCap = p.EndCap = LineCap.Round;
-            g.DrawArc(p, 6, 6, 11, 15, 0, 180);
-            g.DrawArc(p, 6, 6, 11, 12, 180, 180);
-            g.DrawLine(p, 6, 12, 6, 13.5f);
-            g.DrawLine(p, 17, 12, 17, 13.5f);
-            g.DrawLine(p, 11.5f, 9, 11.5f, 12);
-            g.DrawArc(p, 70, 7, 14, 14, 180, 180);
-            g.DrawLine(p, 70, 14, 70, 18);
-            g.DrawLine(p, 84, 14, 84, 18);
-            g.DrawRectangle(p, 70, 14, 3, 6);
-            g.DrawRectangle(p, 81, 14, 3, 6);
-        }
+            var d = items[i];
+            g.ResetTransform();
+            g.TranslateTransform(66 * i, 0);
+            using (var p = new Pen(ForeColor, 1.15f))
+            {
+                p.StartCap = p.EndCap = LineCap.Round;
+                if (d.Kind == "mouse")
+                {
+                    g.DrawArc(p, 6, 6, 11, 15, 0, 180);
+                    g.DrawArc(p, 6, 6, 11, 12, 180, 180);
+                    g.DrawLine(p, 6, 12, 6, 13.5f);
+                    g.DrawLine(p, 17, 12, 17, 13.5f);
+                    g.DrawLine(p, 11.5f, 9, 11.5f, 12);
+                }
+                else if (d.Kind == "audio")
+                {
+                    g.DrawArc(p, 4, 7, 14, 14, 180, 180);
+                    g.DrawLine(p, 4, 14, 4, 18);
+                    g.DrawLine(p, 18, 14, 18, 18);
+                    g.DrawRectangle(p, 4, 14, 3, 6);
+                    g.DrawRectangle(p, 15, 14, 3, 6);
+                }
+                else if (d.Kind == "key")
+                {
+                    g.DrawRectangle(p, 2, 8, 18, 12);
+                    for (int j = 5; j < 19; j += 3)
+                    {
+                        g.DrawLine(p, j, 11, j, 11.4f);
+                        g.DrawLine(p, j, 14, j, 14.4f);
+                    }
 
-        for (int i = 0; i < 2; i++)
-            TextRenderer.DrawText(g, values[1 - i], Font, new Rectangle(23 + i * 66, 0, 42, 28), ForeColor, BackColor, TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+                    g.DrawLine(p, 7, 17, 15, 17);
+                }
+                else
+                {
+                    g.DrawRectangle(p, 3, 9, 14, 10);
+                    g.DrawLine(p, 19, 12, 19, 16);
+                    if (d.Level > 0)
+                        using (var b = new SolidBrush(ForeColor))
+                            g.FillRectangle(b, 5, 11, d.Level / 10f, 6);
+                }
+            }
+
+            g.ResetTransform();
+            TextRenderer.DrawText(g, d.Percent, Font, new Rectangle(23 + i * 66, 0, 42, 28), ForeColor, BackColor, TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        }
     }
 }

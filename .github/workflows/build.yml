@@ -15,3 +15,21 @@ jobs:
             bin/ChargeTray.exe
             LICENSE
           if-no-files-found: error
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release v1.1.0 ')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ChargeTray-Windows
+      - name: Publish standalone Windows binary
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $hash = (Get-FileHash bin/ChargeTray.exe).Hash
+          $notes = "Windows 11 x64 · Download ChargeTray.exe and run it. Right-click the indicators for settings. Windows and HID battery support depends on device firmware.`n`nСкачайте ChargeTray.exe и запустите. Настройки открываются правым кликом. Поддержка зависит от устройства.`n`nSHA256 $hash"
+          gh release create v1.1.0 bin/ChargeTray.exe LICENSE --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "ChargeTray 1.1.0 · Windows + HID" --notes $notes
